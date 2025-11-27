@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 实时粒子交互系统</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; color: #fff; font-family: sans-serif; }
+        canvas { display: block; }
+        #webcam { display: none; }
+        #fullscreen-btn {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            padding: 10px 15px;
+            background: rgba(255, 255, 255, 0.2);
+            color: white;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 16px;
+            z-index: 100;
+        }
+        #loading-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: #000;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            font-size: 1.2em;
+            z-index: 200;
+            transition: opacity 0.5s;
+        }
+    </style>
+</head>
+<body>
+    <div id="loading-overlay">
+        <p>正在加载手势识别模型...</p>
+        <p>(首次加载可能需要 5-10 秒)</p>
+    </div>
+
+    <video id="webcam" autoplay playsinline></video>
+    <button id="fullscreen-btn">全屏</button>
+    
+    <script async src="https://unpkg.com/es-module-shims@1.6.3/dist/es-module-shims.js"></script>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.158.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.158.0/examples/jsm/",
+            "lil-gui": "https://unpkg.com/lil-gui@0.19.1/dist/lil-gui.esm.js",
+            "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.9"
+        }
+    }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { GUI } from 'lil-gui';
+        import { HandLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
+
+        let scene, camera, renderer, controls, clock;
+        let particleSystem, particleMaterial, particleGeometry;
+        let fireworksSystem, fireworksMaterial, fireworksGeometry;
+        let handLandmarker;
+        let gestureState = { scale: 1.0, diffusion: 0.0, rotation: 0.0 };
+        let currentScale = 1.0;
+        let currentDiffusion = 0.0;
+        let currentRotation = 0.0;
+
+        const video = document.getElementById('webcam');
+        const loadingOverlay = document.getElementById('loading-overlay');
+        const tempPos = new THREE.Vector3();
+
+        const guiControls = {
+            model: 'Heart',
+            color: '#FFFFFF',
+            fullscreen: toggleFullscreen
+        };
+
+        function init() {
+            scene = new THREE.Scene();
+            clock = new THREE.Clock();
+
+            camera = new THREE.PerspectiveCamera(
+                75,
+                window.innerWidth / window.innerHeight,
+                0.1,
+                1000
+            );
+            camera.position.set(0, 0, 25);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            document.body.appendChild(renderer.domElement);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+
+            initParticles();
+            initFireworks();
+            initGUI();
+            initHandTracking();
+            initEventListeners();
+
+            animate();
+        }
+
+        async function initHandTracking() {
+            try {
+                const vision = await FilesetResolver.forVisionTasks(
+                    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.9/wasm"
+                );
+
+                handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                    baseOptions: {
+                        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                        delegate: "GPU"
+                    },
+                    runningMode: "VIDEO",
+                    numHands: 1
+                });
+
+                loadingOverlay.style.opacity = 0;
+                loadingOverlay.style.pointerEvents = 'none';
+                startWebcam();
+            } catch (error) {
+                console.error("Failed to load Hand Landmarker:", error);
+                loadingOverlay.innerHTML = "<p>手势模型加载失败，请刷新页面。</p>";
+            }
+        }
+
+        function startWebcam() {
+            navigator.mediaDevices.getUserMedia({
+                video: { width: 640, height: 480 },
+                audio: false
+            }).then(stream => {
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", predictWebcam);
+            }).catch(err => {
+                console.error("Webcam error:", err);
+                alert("无法访问摄像头。手势功能将无法使用。");
+            });
+        }
+
+        let lastVideoTime = -1;
+        async function predictWebcam() {
+            if (video.readyState < 2) {
+                requestAnimationFrame(predictWebcam);
+                return;
+            }
+
+            if (video.currentTime !== lastVideoTime && handLandmarker) {
+                lastVideoTime = video.currentTime;
+                const results = await handLandmarker.detectForVideo(
+                    video,
+                    performance.now()
+                );
+                processGesture(results);
+            }
+            requestAnimationFrame(predictWebcam);
+        }
+
+        function processGesture(results) {
+            if (results.landmarks && results.landmarks.length > 0) {
+                const landmarks = results.landmarks[0];
+                const thumbTip = landmarks[4];
+                const indexTip = landmarks[8];
+
+                const dx = thumbTip.x - indexTip.x;
+                const dy = thumbTip.y - indexTip.y;
+                const distance = Math.sqrt(dx * dx + dy * dy);
+
+                const minDistance = 0.03;
+                const maxDistance = 0.2;
+
+                let openness = THREE.MathUtils.clamp(
+                    (distance - minDistance) / (maxDistance - minDistance),
+                    0,
+                    1
+                );
+
+                gestureState.scale = THREE.MathUtils.lerp(0.5, 1.5, openness);
+                gestureState.diffusion = THREE.MathUtils.lerp(0.0, 1.0, openness);
+
+                const handX = indexTip.x;
+                const rotationTarget = (handX - 0.5) * 4.0;
+                gestureState.rotation = rotationTarget;
+            } else {
+                gestureState.scale = 1.0;
+                gestureState.diffusion = 0.0;
+                gestureState.rotation = 0.0;
+            }
+        }
+
+        const vertexShader = `
+            uniform float u_time;
+            uniform float u_scale;
+            uniform float u_diffusion;
+            uniform float u_size;
+
+            attribute vec3 a_originalPosition;
+            attribute float a_randomness;
+
+            varying float v_random;
+
+            void main() {
+                v_random = a_randomness;
+
+                vec3 offset = normalize(a_originalPosition) * a_randomness * u_diffusion * 8.0;
+
+                if (length(a_originalPosition) < 0.001) {
+                    offset = vec3(
+                        a_randomness - 0.5,
+                        a_randomness * 0.5,
+                        a_randomness - 0.5
+                    ) * 2.0 * u_diffusion * 8.0;
+                }
+
+                vec3 finalPosition = (a_originalPosition + offset) * u_scale;
+
+                vec4 modelPosition = modelMatrix * vec4(finalPosition, 1.0);
+                vec4 viewPosition = viewMatrix * modelPosition;
+
+                gl_Position = projectionMatrix * viewPosition;
+                gl_PointSize = u_size * (1.0 + a_randomness * 0.5) * (20.0 / -viewPosition.z);
+            }
+        `;
+
+        const fragmentShader = `
+            uniform vec3 u_color;
+            varying float v_random;
+
+            void main() {
+                float strength = 1.0 - (distance(gl_PointCoord, vec2(0.5)) * 2.0);
+                gl_FragColor = vec4(u_color, strength * (1.0 - v_random * 0.3));
+            }
+        `;
+
+        const PARTICLE_COUNT = 30000;
+
+        function initParticles() {
+            particleGeometry = new THREE.BufferGeometry();
+
+            const uniforms = {
+                u_time: { value: 0.0 },
+                u_scale: { value: 1.0 },
+                u_diffusion: { value: 0.0 },
+                u_size: { value: 10.0 },
+                u_color: { value: new THREE.Color(0xffffff) }
+            };
+
+            particleMaterial = new THREE.ShaderMaterial({
+                uniforms: uniforms,
+                vertexShader: vertexShader,
+                fragmentShader: fragmentShader,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                transparent: true,
+                vertexColors: false
+            });
+
+            particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+            scene.add(particleSystem);
+
+            updateParticleModel('Heart');
+        }
+
+        function updateParticleModel(modelName) {
+            const positions = new Float32Array(PARTICLE_COUNT * 3);
+            const randomness = new Float32Array(PARTICLE_COUNT);
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+                let t, r, angle, radius, innerRadius, outerRadius;
+
+                switch (modelName) {
+                    case 'Heart':
+                        t = Math.random() * 2 * Math.PI;
+                        r = 0.6;
+                        tempPos.x = r * 16 * Math.pow(Math.sin(t), 3);
+                        tempPos.y = r * (
+                            13 * Math.cos(t)
+                            - 5 * Math.cos(2 * t)
+                            - 2 * Math.cos(3 * t)
+                            - Math.cos(4 * t)
+                        );
+                        tempPos.z = (Math.random() - 0.5) * 3;
+                        break;
+
+                    case 'Flower':
+                        angle = Math.random() * Math.PI * 2;
+                        radius = Math.random() * 5 + 5;
+                        tempPos.set(
+                            Math.cos(angle) * (radius + Math.sin(angle * 6) * 2),
+                            Math.sin(angle) * (radius + Math.sin(angle * 6) * 2),
+                            (Math.random() - 0.5) * 2
+                        );
+                        break;
+
+                    case 'Saturn':
+                        innerRadius = 8;
+                        outerRadius = 14;
+
+                        if (Math.random() > 0.4) {
+                            tempPos.setFromSphericalCoords(
+                                Math.random() * innerRadius * 0.9,
+                                Math.acos(1 - 2 * Math.random()),
+                                Math.random() * 2 * Math.PI
+                            );
+                        } else {
+                            angle = Math.random() * Math.PI * 2;
+                            radius = THREE.MathUtils.lerp(innerRadius, outerRadius, Math.random());
+                            tempPos.set(
+                                Math.cos(angle) * radius,
+                                (Math.random() - 0.5) * 0.5,
+                                Math.sin(angle) * radius
+                            );
+                            tempPos.applyAxisAngle(new THREE.Vector3(1, 0, 0), 0.4);
+                        }
+                        break;
+
+                    default:
+                        tempPos.setFromSphericalCoords(
+                            10 * Math.random(),
+                            Math.acos(1 - 2 * Math.random()),
+                            Math.random() * 2 * Math.PI
+                        );
+                }
+
+                positions[i3]     = tempPos.x;
+                positions[i3 + 1] = tempPos.y;
+                positions[i3 + 2] = tempPos.z;
+                randomness[i]     = Math.random();
+            }
+
+            particleGeometry.setAttribute(
+                'position',
+                new THREE.BufferAttribute(positions, 3)
+            );
+            particleGeometry.setAttribute(
+                'a_originalPosition',
+                new THREE.BufferAttribute(positions, 3)
+            );
+            particleGeometry.setAttribute(
+                'a_randomness',
+                new THREE.BufferAttribute(randomness, 1)
+            );
+
+            particleGeometry.attributes.position.needsUpdate = true;
+            particleGeometry.attributes.a_originalPosition.needsUpdate = true;
+            particleGeometry.attributes.a_randomness.needsUpdate = true;
+
+            particleGeometry.computeBoundingSphere();
+        }
+
+        const FIREWORK_COUNT = 5000;
+        let lastExplosion = 0;
+
+        function initFireworks() {
+            fireworksGeometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(FIREWORK_COUNT * 3);
+            const colors = new Float32Array(FIREWORK_COUNT * 3);
+            const life = new Float32Array(FIREWORK_COUNT);
+            const velocity = new Float32Array(FIREWORK_COUNT * 3);
+
+            for (let i = 0; i < FIREWORK_COUNT; i++) {
+                life[i] = -1.0;
+                positions[i * 3]     = 0;
+                positions[i * 3 + 1] = -999;
+                positions[i * 3 + 2] = 0;
+            }
+
+            fireworksGeometry.setAttribute(
+                'position',
+                new THREE.BufferAttribute(positions, 3)
+            );
+            fireworksGeometry.setAttribute(
+                'color',
+                new THREE.BufferAttribute(colors, 3)
+            );
+            fireworksGeometry.setAttribute(
+                'a_life',
+                new THREE.BufferAttribute(life, 1)
+            );
+            fireworksGeometry.setAttribute(
+                'a_velocity',
+                new THREE.BufferAttribute(velocity, 3)
+            );
+
+            fireworksMaterial = new THREE.PointsMaterial({
+                size: 0.2,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                vertexColors: true,
+                depthWrite: false,
+                sizeAttenuation: true
+            });
+
+            fireworksSystem = new THREE.Points(fireworksGeometry, fireworksMaterial);
+            fireworksSystem.visible = false;
+            scene.add(fireworksSystem);
+        }
+
+        function updateFireworks(delta) {
+            if (!fireworksSystem.visible) return;
+
+            const now = clock.getElapsedTime();
+            const lifeAttr = fireworksSystem.geometry.attributes.a_life;
+            const posAttr  = fireworksSystem.geometry.attributes.position;
+            const velAttr  = fireworksSystem.geometry.attributes.a_velocity;
+            const colAttr  = fireworksSystem.geometry.attributes.color;
+            const gravity = -9.8;
+
+            for (let i = 0; i < lifeAttr.count; i++) {
+                if (lifeAttr.getX(i) > 0.0) {
+                    lifeAttr.setX(i, lifeAttr.getX(i) - delta * 0.5);
+
+                    velAttr.setY(i, velAttr.getY(i) + gravity * delta * 0.1);
+
+                    posAttr.setX(i, posAttr.getX(i) + velAttr.getX(i) * delta);
+                    posAttr.setY(i, posAttr.getY(i) + velAttr.getY(i) * delta);
+                    posAttr.setZ(i, posAttr.getZ(i) + velAttr.getZ(i) * delta);
+                } else if (lifeAttr.getX(i) > -1.0) {
+                    lifeAttr.setX(i, -1.0);
+                    posAttr.setY(i, -999);
+                }
+            }
+
+            const explosionInterval = THREE.MathUtils.lerp(1.5, 0.2, currentDiffusion);
+            if (now - lastExplosion > explosionInterval) {
+                lastExplosion = now;
+
+                const particlesToSpawn = 100 + Math.random() * 100;
+                let spawned = 0;
+                const startX = (Math.random() - 0.5) * 30;
+                const startY = Math.random() * 10 + 10;
+                const startZ = (Math.random() - 0.5) * 20;
+                const explosionColor = new THREE.Color().setHSL(
+                    Math.random(),
+                    1.0,
+                    0.6
+                );
+
+                for (let i = 0; i < lifeAttr.count && spawned < particlesToSpawn; i++) {
+                    if (lifeAttr.getX(i) === -1.0) {
+                        lifeAttr.setX(i, Math.random() * 1.0 + 1.0);
+                        posAttr.setXYZ(i, startX, startY, startZ);
+
+                        const theta = Math.random() * 2 * Math.PI;
+                        const phi   = Math.acos(1 - 2 * Math.random());
+                        const speed = Math.random() * 8 + 5;
+
+                        velAttr.setXYZ(
+                            i,
+                            speed * Math.sin(phi) * Math.cos(theta),
+                            speed * Math.sin(phi) * Math.sin(theta),
+                            speed * Math.cos(phi)
+                        );
+
+                        colAttr.setXYZ(i, explosionColor.r, explosionColor.g, explosionColor.b);
+                        spawned++;
+                    }
+                }
+            }
+
+            lifeAttr.needsUpdate = true;
+            posAttr.needsUpdate = true;
+            velAttr.needsUpdate = true;
+            colAttr.needsUpdate = true;
+        }
+
+        function initGUI() {
+            const gui = new GUI();
+
+            gui.add(guiControls, 'model', ['Heart', 'Saturn', 'Flower', 'Sphere', 'Fireworks'])
+                .name('选择模型')
+                .onChange(value => {
+                    if (value === 'Fireworks') {
+                        particleSystem.visible = false;
+                        fireworksSystem.visible = true;
+                    } else {
+                        particleSystem.visible = true;
+                        fireworksSystem.visible = false;
+                        updateParticleModel(value);
+                    }
+                });
+
+            gui.addColor(guiControls, 'color')
+                .name('粒子颜色')
+                .onChange(value => {
+                    particleMaterial.uniforms.u_color.value.set(value);
+                });
+
+            gui.add(guiControls, 'fullscreen').name('全屏/退出');
+        }
+
+        function toggleFullscreen() {
+            if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen();
+            } else {
+                document.exitFullscreen();
+            }
+        }
+
+        function initEventListeners() {
+            document.getElementById('fullscreen-btn')
+                .addEventListener('click', toggleFullscreen);
+
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const delta = clock.getDelta();
+
+            currentScale = THREE.MathUtils.lerp(currentScale, gestureState.scale, 0.05);
+            currentDiffusion = THREE.MathUtils.lerp(currentDiffusion, gestureState.diffusion, 0.05);
+            currentRotation = THREE.MathUtils.lerp(currentRotation, gestureState.rotation, 0.05);
+
+            if (particleSystem.visible) {
+                particleMaterial.uniforms.u_time.value = clock.getElapsedTime();
+                particleMaterial.uniforms.u_scale.value = currentScale;
+                particleMaterial.uniforms.u_diffusion.value = currentDiffusion;
+                particleSystem.rotation.y += currentRotation * delta;
+            }
+
+            if (fireworksSystem.visible) {
+                updateFireworks(delta);
+            }
+
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        init();
+    </script>
+</body>
+</html>
